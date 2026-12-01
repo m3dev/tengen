@@ -93,6 +93,10 @@ export class PypiRegistryProxy extends RegistryProxy {
         const rewritten = urlPrefix
           ? rewriteFileUrls(filtered, urlPrefix)
           : filtered;
+        // Match pypi.org's caching.
+        res
+          .setHeader('cache-control', 'max-age=600, public')
+          .setHeader('vary', 'Accept');
         if (
           req.headers.accept?.includes('application/vnd.pypi.simple.v1+json')
         ) {
