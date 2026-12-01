@@ -124,6 +124,29 @@ describe('PypiRegistryProxy – simple API (/simple/{name}/)', () => {
     expect(res.json).toHaveBeenCalled();
   });
 
+  it('lets clients cache the index like pypi.org does', async () => {
+    const data = {
+      meta: { 'api-version': '1.0' },
+      name: 'requests',
+      versions: [],
+      files: [],
+    };
+    const res = await handle('/simple/requests/', data);
+    expect(res.setHeader).toHaveBeenCalledWith(
+      'cache-control',
+      'max-age=600, public',
+    );
+    expect(res.setHeader).toHaveBeenCalledWith('vary', 'Accept');
+  });
+
+  it('does not cache an upstream error', async () => {
+    const res = await handle('/simple/requests/', { error: 'not found' }, 404);
+    expect(res.setHeader).not.toHaveBeenCalledWith(
+      'cache-control',
+      expect.anything(),
+    );
+  });
+
   it('filters out files published after cutoff', async () => {
     const data = {
       meta: { 'api-version': '1.0' },
