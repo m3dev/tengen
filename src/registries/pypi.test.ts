@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { PypiRegistryProxy } from './pypi.ts';
+import { PypiRegistryProxy, versionKey } from './pypi.ts';
 import { makeHandle, makeReq, makeRes, responseBody } from './test-helpers.ts';
 
 vi.mock('axios', () => ({
@@ -302,6 +302,121 @@ describe('PypiRegistryProxy – simple API (/simple/{name}/)', () => {
     expect(html).toContain(
       'href="https://files.pythonhosted.org/packages/requests-2.28.0.tar.gz"',
     );
+  });
+});
+
+describe('PypiRegistryProxy – simple API with unnormalized filename versions', () => {
+  // PyPI lists `13.0.3` in `versions`, but the wheel keeps `13.0.3.0` in its
+  // filename (e.g. cuda-toolkit). Both must be kept, not dropped.
+  it('keeps a file whose filename version is an unnormalized spelling of a listed version', async () => {
+    const data = {
+      meta: { 'api-version': '1.0' },
+      name: 'cuda-toolkit',
+      versions: ['13.0.2', '13.0.3'],
+      files: [
+        makeSimpleFile('cuda_toolkit-13.0.2-py2.py3-none-any.whl', '2024-01-01T00:00:00Z'),
+        makeSimpleFile('cuda_toolkit-13.0.3.0-py2.py3-none-any.whl', '2024-01-02T00:00:00Z'),
+      ],
+    };
+    vi.mocked(axios.get).mockResolvedValue({ status: 200, data, headers: {} });
+    const res = makeRes();
+    await proxy.handleRequest(
+      makeReq('/simple/cuda-toolkit/', {
+        accept: 'application/vnd.pypi.simple.v1+json',
+      }),
+      res,
+    );
+    const result = responseBody(res);
+    expect(
+      (result['files'] as Record<string, unknown>[]).map((f) => f['filename']),
+    ).toEqual([
+      'cuda_toolkit-13.0.2-py2.py3-none-any.whl',
+      'cuda_toolkit-13.0.3.0-py2.py3-none-any.whl',
+    ]);
+    expect(result['versions']).toEqual(['13.0.2', '13.0.3']);
+  });
+
+  it('still applies the delay to a file with an unnormalized filename version', async () => {
+    const data = {
+      meta: { 'api-version': '1.0' },
+      name: 'cuda-toolkit',
+      versions: ['13.0.3'],
+      files: [
+        makeSimpleFile('cuda_toolkit-13.0.3.0-py2.py3-none-any.whl', '2024-02-01T00:00:00Z'),
+      ],
+    };
+    vi.mocked(axios.get).mockResolvedValue({ status: 200, data, headers: {} });
+    const res = makeRes();
+    await proxy.handleRequest(
+      makeReq('/simple/cuda-toolkit/', {
+        accept: 'application/vnd.pypi.simple.v1+json',
+      }),
+      res,
+    );
+    const result = responseBody(res);
+    expect(result['files']).toEqual([]);
+    expect(result['versions']).toEqual([]);
+  });
+
+  it('does not associate 1.0.1 files with version 1.0', async () => {
+    const data = {
+      meta: { 'api-version': '1.0' },
+      name: 'pkg',
+      versions: ['1.0'],
+      files: [makeSimpleFile('pkg-1.0.1-py3-none-any.whl', '2024-01-01T00:00:00Z')],
+    };
+    vi.mocked(axios.get).mockResolvedValue({ status: 200, data, headers: {} });
+    const res = makeRes();
+    await proxy.handleRequest(
+      makeReq('/simple/pkg/', { accept: 'application/vnd.pypi.simple.v1+json' }),
+      res,
+    );
+    expect(responseBody(res)['files']).toEqual([]);
+  });
+
+  it('redirects the download of a file with an unnormalized filename version', async () => {
+    const data = {
+      meta: { 'api-version': '1.0' },
+      name: 'cuda-toolkit',
+      versions: ['13.0.3'],
+      files: [
+        makeSimpleFile('cuda_toolkit-13.0.3.0-py2.py3-none-any.whl', '2024-01-01T00:00:00Z'),
+      ],
+    };
+    vi.mocked(axios.get).mockResolvedValue({ status: 200, data, headers: {} });
+    const res = makeRes();
+    await proxy.handleRequest(
+      makeReq('/packages/cuda_toolkit-13.0.3.0-py2.py3-none-any.whl'),
+      res,
+    );
+    expect(res.redirect).toHaveBeenCalledWith(
+      307,
+      'https://pypi.org/packages/cuda_toolkit-13.0.3.0-py2.py3-none-any.whl',
+    );
+  });
+});
+
+describe('versionKey', () => {
+  it.each([
+    ['13.0.3.0', '13.0.3'],
+    ['13.0.3', '13.0.3'],
+    ['1.0', '1'],
+    ['1.0.0', '1'],
+    ['0', '0'],
+    ['01.02', '1.2'],
+    ['V1.0', '1'],
+    ['0!1.0', '1'],
+    ['1!1.0', '1!1'],
+    ['1.0.0rc1', '1rc1'],
+    ['2.0.0.post1', '2.post1'],
+    ['1.0.1', '1.0.1'],
+    ['20240101000000000001', '20240101000000000001'],
+  ])('%s → %s', (input, expected) => {
+    expect(versionKey(input)).toBe(expected);
+  });
+
+  it('keeps 1.0.1 and 1.0 distinct', () => {
+    expect(versionKey('1.0.1')).not.toBe(versionKey('1.0'));
   });
 });
 
