@@ -42,6 +42,12 @@ interface SimpleApiMetadata {
 export class PypiRegistryProxy extends RegistryProxy {
   readonly name = 'pypi';
 
+  // A malicious `1.0.0` must also block a file spelled `1.0` or `1.0.0.0`:
+  // pip and uv treat them as the same version.
+  protected override maliciousVersionKey(version: string): string {
+    return versionKey(version);
+  }
+
   /**
    * Routes:
    *   /simple/{name}              → Simple API (HTML or JSON); file URLs are rewritten to proxy-relative paths

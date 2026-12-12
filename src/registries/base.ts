@@ -125,6 +125,17 @@ export abstract class RegistryProxy {
   protected get dbKey(): string {
     return this.name;
   }
+
+  /**
+   * Key under which two version strings are the same version when matching
+   * against the malicious DB. Defaults to the string itself; a registry whose
+   * versions have several spellings (e.g. PyPI, where `1.0` and `1.0.0` are
+   * the same release under PEP 440) can override this so that a malicious
+   * entry also blocks the other spellings.
+   */
+  protected maliciousVersionKey(version: string): string {
+    return version;
+  }
   protected readonly config: RegistryConfig;
   private readonly routing: CustomRouting[] = [];
   private cachedMaliciousDb:
@@ -418,7 +429,12 @@ export abstract class RegistryProxy {
       }
       const maliciousVersionSet = db.versions.get(packageName);
       if (maliciousVersionSet !== undefined) {
-        filtered = filtered.filter((v) => !maliciousVersionSet.has(v.version));
+        const maliciousKeys = new Set(
+          [...maliciousVersionSet].map((v) => this.maliciousVersionKey(v)),
+        );
+        filtered = filtered.filter(
+          (v) => !maliciousKeys.has(this.maliciousVersionKey(v.version)),
+        );
       }
     }
 

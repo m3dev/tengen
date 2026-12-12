@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { PypiRegistryProxy, versionKey } from './pypi.ts';
 import { makeHandle, makeReq, makeRes, responseBody } from './test-helpers.ts';
+import { __resetCachesForTesting } from './base.ts';
 
 vi.mock('axios', () => ({
   default: { get: vi.fn() },
@@ -873,6 +874,9 @@ describe('PypiRegistryProxy – malicious filtering', () => {
   let maliciousHandle: ReturnType<typeof makeHandle>;
 
   beforeEach(() => {
+    // The combined DB is cached per module; reset it so a test that installs
+    // its own DB actually gets it.
+    __resetCachesForTesting();
     mockReadFileSync.mockReturnValue(MALICIOUS_DB);
     maliciousProxy = new PypiRegistryProxy({
       upstream: 'https://pypi.org',
@@ -927,13 +931,15 @@ describe('PypiRegistryProxy – malicious filtering', () => {
   });
 
   it('does not leak a malicious version whose number is a prefix of a safe one (simple API)', async () => {
-    // Regression: substring matching on `-${ver}.` made `requests-2.28.0.*`
-    // match `ver="2.28"` too, so a malicious 2.28.0 could slip through under
-    // the 2.28 label even when 2.28.0 itself was in the malicious DB.
+    // Regression: substring matching on `-${ver}.` made `requests-2.28.1.*`
+    // match `ver="2.28"` too, so a malicious 2.28.1 could slip through under
+    // the 2.28 label even when 2.28.1 itself was in the malicious DB.
+    // (`2.28` and `2.28.0` are the same version under PEP 440, so a malicious
+    // `2.28.0` blocks both; see the test below.)
     const maliciousDb = JSON.stringify({
       pypi: {
         maliciousPackages: [],
-        maliciousVersions: { requests: ['2.28.0'] },
+        maliciousVersions: { requests: ['2.28.1'] },
       },
     });
     mockReadFileSync.mockReturnValue(maliciousDb);
@@ -946,10 +952,10 @@ describe('PypiRegistryProxy – malicious filtering', () => {
     const data = {
       meta: { 'api-version': '1.0' },
       name: 'requests',
-      versions: ['2.28', '2.28.0'],
+      versions: ['2.28', '2.28.1'],
       files: [
         makeSimpleFile('requests-2.28.tar.gz', '2024-01-01T00:00:00Z'),
-        makeSimpleFile('requests-2.28.0.tar.gz', '2024-01-01T00:00:00Z'),
+        makeSimpleFile('requests-2.28.1.tar.gz', '2024-01-01T00:00:00Z'),
       ],
     };
     vi.mocked(axios.get).mockResolvedValue({ status: 200, data, headers: {} });
@@ -961,6 +967,79 @@ describe('PypiRegistryProxy – malicious filtering', () => {
     const result = responseBody(res);
     const files = result['files'] as Record<string, unknown>[];
     expect(files.map((f) => f['filename'])).toEqual(['requests-2.28.tar.gz']);
+  });
+
+  it('blocks every PEP 440 spelling of a malicious version (simple API)', async () => {
+    // The DB says `13.0.3.0`; PyPI lists `13.0.3` and one file keeps the
+    // `13.0.3.0` spelling, another uses `13.0.3`. Both are the same version.
+    mockReadFileSync.mockReturnValue(
+      JSON.stringify({
+        pypi: { maliciousPackages: [], maliciousVersions: { pkg: ['13.0.3.0'] } },
+      }),
+    );
+    const spellingProxy = new PypiRegistryProxy({
+      upstream: 'https://pypi.org',
+      delayMs: DELAY_MS,
+      maliciousDbPath: '/dev/null',
+    });
+    const data = {
+      meta: { 'api-version': '1.0' },
+      name: 'pkg',
+      versions: ['13.0.2', '13.0.3'],
+      files: [
+        makeSimpleFile('pkg-13.0.2-py3-none-any.whl', '2024-01-01T00:00:00Z'),
+        makeSimpleFile('pkg-13.0.3.0-py3-none-any.whl', '2024-01-01T00:00:00Z'),
+        makeSimpleFile('pkg-13.0.3.tar.gz', '2024-01-01T00:00:00Z'),
+      ],
+    };
+    vi.mocked(axios.get).mockResolvedValue({ status: 200, data, headers: {} });
+    const res = makeRes();
+    await spellingProxy.handleRequest(
+      makeReq('/simple/pkg/', { accept: 'application/vnd.pypi.simple.v1+json' }),
+      res,
+    );
+    const result = responseBody(res);
+    expect(
+      (result['files'] as Record<string, unknown>[]).map((f) => f['filename']),
+    ).toEqual(['pkg-13.0.2-py3-none-any.whl']);
+    expect(result['versions']).toEqual(['13.0.2']);
+  });
+
+  it('blocks 2.28 when 2.28.0 is malicious (simple API)', async () => {
+    const data = {
+      meta: { 'api-version': '1.0' },
+      name: 'requests',
+      versions: ['2.28', '2.29.0'],
+      files: [
+        makeSimpleFile('requests-2.28.tar.gz', '2024-01-01T00:00:00Z'),
+        makeSimpleFile('requests-2.29.0.tar.gz', '2024-01-01T00:00:00Z'),
+      ],
+    };
+    vi.mocked(axios.get).mockResolvedValue({ status: 200, data, headers: {} });
+    const res = makeRes();
+    await maliciousProxy.handleRequest(
+      makeReq('/simple/requests/', { accept: 'application/vnd.pypi.simple.v1+json' }),
+      res,
+    );
+    const files = responseBody(res)['files'] as Record<string, unknown>[];
+    expect(files.map((f) => f['filename'])).toEqual(['requests-2.29.0.tar.gz']);
+  });
+
+  it('blocks the download of a malicious version spelled differently in the filename', async () => {
+    const data = {
+      meta: { 'api-version': '1.0' },
+      name: 'requests',
+      versions: ['2.28.0'],
+      files: [makeSimpleFile('requests-2.28.0.0-py3-none-any.whl', '2024-01-01T00:00:00Z')],
+    };
+    vi.mocked(axios.get).mockResolvedValue({ status: 200, data, headers: {} });
+    const res = makeRes();
+    await maliciousProxy.handleRequest(
+      makeReq('/packages/requests-2.28.0.0-py3-none-any.whl'),
+      res,
+    );
+    expect(res.status).toHaveBeenCalledWith(404);
+    expect(res.redirect).not.toHaveBeenCalled();
   });
 
   it('blocks all releases of a fully malicious package (JSON API)', async () => {
