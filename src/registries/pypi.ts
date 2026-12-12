@@ -42,6 +42,12 @@ interface SimpleApiMetadata {
 export class PypiRegistryProxy extends RegistryProxy {
   readonly name = 'pypi';
 
+  // A malicious `1.0.0` must also block a file spelled `1.0` or `1.0.0.0`:
+  // pip and uv treat them as the same version.
+  protected override maliciousVersionKey(version: string): string {
+    return versionKey(version);
+  }
+
   /**
    * Routes:
    *   /simple/{name}              → Simple API (HTML or JSON); file URLs are rewritten to proxy-relative paths
@@ -152,9 +158,19 @@ export class PypiRegistryProxy extends RegistryProxy {
         );
         if (!file?.['upload-time']) return null;
 
+        // Use the normalized version listed by the upstream (e.g. `13.0.3`
+        // for `cuda_toolkit-13.0.3.0-...whl`) so that the allowlist and the
+        // malicious DB, which hold normalized versions, match the file.
+        const upstreamVersions = response.data.versions ?? [];
+        const normalizedVersion = upstreamVersions.includes(version)
+          ? version
+          : (upstreamVersions.find(
+              (v) => versionKey(v) === versionKey(version),
+            ) ?? version);
+
         return {
           packageName,
-          version,
+          version: normalizedVersion,
           published: new Date(file['upload-time'] as string),
           filename,
         };
@@ -172,16 +188,32 @@ function getSimpleApiVersions(
   // with that single version. Substring matching (e.g. `-${ver}.`) would
   // mis-associate `pkg-1.0.1-*.whl` with version `1.0`, letting a malicious
   // `1.0.1` slip through under the `1.0` label.
+  //
+  // `versions` holds PEP 440 normalized versions (e.g. `13.0.3`), while a
+  // filename may keep the unnormalized spelling (e.g.
+  // `cuda_toolkit-13.0.3.0-py2.py3-none-any.whl`). Compare them by
+  // `versionKey` only when there is no exact match, and report the version as
+  // listed in `versions`, so the file and its version are kept together by
+  // `filterSimpleApiMetadata`.
   const knownVersions = new Set(metadata.versions);
+  const knownVersionsByKey = new Map<string, string>();
+  for (const v of metadata.versions) {
+    if (!knownVersionsByKey.has(versionKey(v))) {
+      knownVersionsByKey.set(versionKey(v), v);
+    }
+  }
   const versions: PypiVersionMetadataType[] = [];
   for (const file of metadata.files) {
     if (!file['upload-time']) continue;
     const parsed = parseDownloadFilename(file.filename);
     if (!parsed) continue;
-    if (!knownVersions.has(parsed.version)) continue;
+    const knownVersion = knownVersions.has(parsed.version)
+      ? parsed.version
+      : knownVersionsByKey.get(versionKey(parsed.version));
+    if (knownVersion === undefined) continue;
     versions.push({
       packageName: metadata.name,
-      version: parsed.version,
+      version: knownVersion,
       published: new Date(file['upload-time']),
       filename: file.filename,
     });
@@ -293,6 +325,25 @@ function rewriteJsonApiFileUrls(
     releases,
     urls: metadata.urls.map(rewriteFile),
   };
+}
+
+/**
+ * Comparison key for PEP 440 versions that treats spellings of the same
+ * release as equal: lowercased, without a leading `v` or the default epoch
+ * `0!`, without leading zeros in release segments, and without trailing `.0`
+ * release segments (`13.0.3.0` → `13.0.3`, `1.0` → `1`). Pre/post/dev and
+ * local parts are kept as is. `1.0.1` and `1.0` keep distinct keys.
+ */
+export function versionKey(version: string): string {
+  const v = version.trim().toLowerCase().replace(/^v/, '');
+  const m = /^(\d+!)?(\d+(?:\.\d+)*)(.*)$/.exec(v);
+  if (!m) return v;
+  const epoch = m[1] === undefined || m[1] === '0!' ? '' : m[1];
+  const release = m[2].split('.').map((p) => p.replace(/^0+(?=\d)/, ''));
+  while (release.length > 1 && release[release.length - 1] === '0') {
+    release.pop();
+  }
+  return `${epoch}${release.join('.')}${m[3]}`;
 }
 
 /**
